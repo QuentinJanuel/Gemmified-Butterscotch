@@ -6301,6 +6301,194 @@ static RValue dsGridReadJson(VMContext* ctx, DsGrid* grid, const char* json) {
     return RValue_makeBool(true);
 }
 
+// ===[ GameMaker: Studio 1.x ds_map serialisation ]===
+// GMS 1.x games checksum their own saves (e.g. md5_string_unicode(ds_map_write(map) + salt)), so for
+// them ds_map_write and json_encode have to match the real 1.x runner byte for byte. Measured against
+// a real GMS 1.4 Windows runner; newer games keep the formats above.
+static bool dsIsGms1(const DataWin* dw) {
+    return 16 >= dw->gen8.wadVersion && DataWin_isVersionOlder(dw, 2, 0, 0, 0);
+}
+
+// Before 1.4.9999 a bare ds_map_write wrote the legacy text format and the map had 4096 buckets;
+// from 1.4.9999 it writes the binary format and has 256.
+static bool dsIsLegacyText(const DataWin* dw) {
+    return DataWin_isVersionOlder(dw, 1, 0, 0, 9999);
+}
+
+typedef struct {
+    uint32_t bucket;
+    ptrdiff_t index;
+} DsMapOrderEntry;
+
+static int dsMapOrderCompare(const void* a, const void* b) {
+    const DsMapOrderEntry* x = a;
+    const DsMapOrderEntry* y = b;
+    if (x->bucket != y->bucket) return x->bucket > y->bucket ? -1 : 1;
+    return x->index < y->index ? -1 : x->index > y->index;
+}
+
+// The order a GMS 1.x runner iterates a map in: highest bucket first, the bucket being
+// crc32(key) mod table size, ties in insertion order. Returns malloc'd indices into the map.
+// shortcut: ties use the stb_ds array order, which shdel reshuffles; exact unless two keys share a bucket after a delete.
+static ptrdiff_t* dsMapGms1Order(DsMapEntry* map, uint32_t tableSize) {
+    ptrdiff_t count = shlen(map);
+    DsMapOrderEntry* entries = safeMalloc(sizeof(DsMapOrderEntry) * (size_t) (count > 0 ? count : 1));
+    repeat(count, i) {
+        const char* key = map[i].key;
+        entries[i].bucket = (uint32_t) mz_crc32(MZ_CRC32_INIT, (const unsigned char*) key, strlen(key)) % tableSize;
+        entries[i].index = i;
+    }
+    qsort(entries, (size_t) count, sizeof(DsMapOrderEntry), dsMapOrderCompare);
+    ptrdiff_t* order = safeMalloc(sizeof(ptrdiff_t) * (size_t) (count > 0 ? count : 1));
+    repeat(count, i) order[i] = entries[i].index;
+    free(entries);
+    return order;
+}
+
+// GMS 1.x stores every non-string value as a double; undefined serialises as NaN.
+static double dsGms1Real(RValue val) {
+    return val.type == RVALUE_UNDEFINED ? NAN : (double) RValue_toReal(val);
+}
+
+static void dsAppendHex(StringBuilder* sb, const uint8_t* bytes, size_t len) {
+    static const char HEX_CHARS[] = "0123456789ABCDEF";
+    repeat(len, i) {
+        StringBuilder_appendChar(sb, HEX_CHARS[bytes[i] >> 4]);
+        StringBuilder_appendChar(sb, HEX_CHARS[bytes[i] & 0xF]);
+    }
+}
+
+// Legacy text format: "tag:hex(key):hex(value)" joined by ',', tag = 1 (string key) | 2 (string
+// value). Strings are their UTF-8 bytes; reals their big-endian double with trailing zero bytes
+// dropped, so 1.0 is "3FF0" and 0.0 is "".
+static void dsAppendLegacyHex(StringBuilder* sb, RValue val) {
+    if (val.type == RVALUE_STRING) {
+        const char* str = val.string != nullptr ? val.string : "";
+        dsAppendHex(sb, (const uint8_t*) str, strlen(str));
+        return;
+    }
+    double d = dsGms1Real(val);
+    uint64_t bits;
+    memcpy(&bits, &d, 8);
+    uint8_t be[8];
+    repeat(8, i) be[i] = (uint8_t) (bits >> (56 - 8 * i));
+    size_t len = 8;
+    while (len > 0 && be[len - 1] == 0) len--;
+    dsAppendHex(sb, be, len);
+}
+
+static RValue dsMapWriteGms1(const DataWin* dw, DsMapEntry* map) {
+    bool legacy = dsIsLegacyText(dw);
+    ptrdiff_t* order = dsMapGms1Order(map, legacy ? 4096 : 256);
+    ptrdiff_t count = shlen(map);
+    if (legacy) {
+        StringBuilder sb = StringBuilder_create(64);
+        repeat(count, i) {
+            DsMapEntry* e = &map[order[i]];
+            if (i > 0) StringBuilder_appendChar(&sb, ',');
+            StringBuilder_appendFormat(&sb, "%d:", 1 | (e->value.type == RVALUE_STRING ? 2 : 0));
+            dsAppendLegacyHex(&sb, RValue_makeString(e->key));
+            StringBuilder_appendChar(&sb, ':');
+            dsAppendLegacyHex(&sb, e->value);
+        }
+        free(order);
+        char* out = StringBuilder_toString(&sb);
+        StringBuilder_free(&sb);
+        return RValue_makeOwnedString(out);
+    }
+
+    // Binary: header 402, then each key and value as a string (tag 1) or a double (tag 0).
+    uint8_t* buf = nullptr;
+    dsStreamAppendU32(&buf, 402);
+    dsStreamAppendU32(&buf, (uint32_t) count);
+    repeat(count, i) {
+        DsMapEntry* e = &map[order[i]];
+        dsStreamWriteValue(&buf, RValue_makeString(e->key));
+        if (e->value.type == RVALUE_STRING) {
+            dsStreamWriteValue(&buf, e->value);
+        } else {
+            dsStreamAppendU32(&buf, DS_STREAM_VALUE_REAL);
+            dsStreamAppendF64(&buf, dsGms1Real(e->value));
+        }
+    }
+    free(order);
+    return dsStreamFinishToHexString(buf);
+}
+
+// Decodes one legacy-format field; false if it is not valid hex or too long for a double.
+static bool dsReadLegacyField(const char* hex, size_t hexLen, bool isString, RValue* out) {
+    if ((hexLen & 1) != 0) return false;
+    size_t len = hexLen / 2;
+    if (!isString && len > 8) return false;
+    uint8_t* bytes = safeMalloc(len + 1);
+    repeat(len, i) {
+        int hi = dsHexNibble(hex[i * 2]);
+        int lo = dsHexNibble(hex[i * 2 + 1]);
+        if (hi < 0 || lo < 0) { free(bytes); return false; }
+        bytes[i] = (uint8_t) ((hi << 4) | lo);
+    }
+    if (isString) {
+        bytes[len] = '\0';
+        *out = RValue_makeOwnedString((char*) bytes);
+        return true;
+    }
+    // The dropped bytes were trailing zeros, so pad on the right.
+    uint64_t bits = 0;
+    repeat(len, i) bits |= (uint64_t) bytes[i] << (56 - 8 * i);
+    free(bytes);
+    double d;
+    memcpy(&d, &bits, 8);
+    *out = RValue_makeReal((GMLReal) d);
+    return true;
+}
+
+// Reads the legacy text format above, all or nothing: a half-applied save is worse than none.
+static RValue dsMapReadLegacyText(VMContext* ctx, DsMapEntry** mapPtr, const char* text) {
+    RValue* keys = nullptr;
+    RValue* values = nullptr;
+    bool ok = true;
+    const char* p = text;
+    while (ok) {
+        const char* end = strchr(p, ',');
+        if (end == nullptr) end = p + strlen(p);
+        const char* c1 = memchr(p, ':', (size_t) (end - p));
+        const char* c2 = c1 != nullptr ? memchr(c1 + 1, ':', (size_t) (end - c1 - 1)) : nullptr;
+        if (c2 == nullptr || c1 == p) { ok = false; break; }
+        int tag = atoi(p);
+        RValue key, value;
+        if (!dsReadLegacyField(c1 + 1, (size_t) (c2 - c1 - 1), (tag & 1) != 0, &key)) { ok = false; break; }
+        if (!dsReadLegacyField(c2 + 1, (size_t) (end - c2 - 1), (tag & 2) != 0, &value)) { RValue_free(&key); ok = false; break; }
+        arrput(keys, key);
+        arrput(values, value);
+        if (*end == '\0') break;
+        p = end + 1;
+    }
+
+    if (ok) {
+        ptrdiff_t len = shlen(*mapPtr);
+        repeat(len, i) {
+            RValue_free(&(*mapPtr)[i].value);
+            free((*mapPtr)[i].key);
+        }
+        shfree(*mapPtr);
+        *mapPtr = nullptr;
+        repeat(arrlen(keys), i) {
+            RValue addArgs[3];
+            addArgs[0] = RValue_makeInt32((int32_t) (mapPtr - ctx->runner->dsMapPool));
+            addArgs[1] = keys[i];
+            addArgs[2] = values[i];
+            dsMapAddCommon(ctx, addArgs, 3, false, 0);
+        }
+    }
+    repeat(arrlen(keys), i) {
+        RValue_free(&keys[i]);
+        RValue_free(&values[i]);
+    }
+    arrfree(keys);
+    arrfree(values);
+    return RValue_makeBool(ok);
+}
+
 static RValue builtin_ds_map_read(VMContext* ctx, RValue* args, int32_t argCount) {
     REQUIRE_ARGC_AT_LEAST("ds_map_read", 2, RValue_makeBool(false));
     Runner* runner = ctx->runner;
@@ -6310,6 +6498,8 @@ static RValue builtin_ds_map_read(VMContext* ctx, RValue* args, int32_t argCount
         return RValue_makeBool(false);
     }
     if (args[1].string[0] == '{') return dsMapReadJson(ctx, mapPtr, args[1].string);
+    // The binary format is bare hex, so a ':' can only be the legacy text format's separator.
+    if (strchr(args[1].string, ':') != nullptr) return dsMapReadLegacyText(ctx, mapPtr, args[1].string);
     return dsMapReadNative(ctx, mapPtr, args[1].string);
 }
 
@@ -6330,6 +6520,7 @@ static RValue builtin_ds_map_write(VMContext* ctx, RValue* args, MAYBE_UNUSED in
     int32_t id = RValue_toInt32(args[0]);
     DsMapEntry** mapPtr = dsMapGet(runner, id);
     if (mapPtr == nullptr) return RValue_makeOwnedString(safeStrdup(""));
+    if (dsIsGms1(ctx->dataWin)) return dsMapWriteGms1(ctx->dataWin, *mapPtr);
 
     uint8_t* buf = nullptr;
     ptrdiff_t count = shlen(*mapPtr);
@@ -19399,6 +19590,54 @@ static void jsonEncodeValue(JsonWriter* writer, RValue val, bool useFloatMarkers
     }
 }
 
+// The 1.x runner's escaping (json-c's): '/' too, and other control characters as \u00XX.
+static void jsonAppendGms1String(StringBuilder* sb, const char* str) {
+    StringBuilder_appendChar(sb, '"');
+    for (const char* p = str; *p != '\0'; p++) {
+        unsigned char c = (unsigned char) *p;
+        switch (c) {
+            case '"':  StringBuilder_append(sb, "\\\""); break;
+            case '\\': StringBuilder_append(sb, "\\\\"); break;
+            case '/':  StringBuilder_append(sb, "\\/"); break;
+            case '\b': StringBuilder_append(sb, "\\b"); break;
+            case '\f': StringBuilder_append(sb, "\\f"); break;
+            case '\n': StringBuilder_append(sb, "\\n"); break;
+            case '\r': StringBuilder_append(sb, "\\r"); break;
+            case '\t': StringBuilder_append(sb, "\\t"); break;
+            default:
+                if (32 > c) StringBuilder_appendFormat(sb, "\\u%04x", c);
+                else StringBuilder_appendChar(sb, (char) c);
+                break;
+        }
+    }
+    StringBuilder_appendChar(sb, '"');
+}
+
+// GMS 1.x json_encode: { "k": v, "k2": v2 } in the runner's map order, reals always "%f".
+static RValue jsonEncodeGms1(const DataWin* dw, DsMapEntry* map) {
+    ptrdiff_t* order = dsMapGms1Order(map, dsIsLegacyText(dw) ? 4096 : 256);
+    StringBuilder sb = StringBuilder_create(256);
+    StringBuilder_appendChar(&sb, '{');
+    repeat(shlen(map), i) {
+        DsMapEntry* e = &map[order[i]];
+        StringBuilder_append(&sb, i > 0 ? ", " : " ");
+        jsonAppendGms1String(&sb, e->key);
+        StringBuilder_append(&sb, ": ");
+        if (e->value.type == RVALUE_STRING) {
+            jsonAppendGms1String(&sb, e->value.string != nullptr ? e->value.string : "");
+        } else if (e->value.type == RVALUE_UNDEFINED) {
+            StringBuilder_append(&sb, "null");
+        } else {
+            StringBuilder_appendFormat(&sb, "%f", (double) RValue_toReal(e->value));
+        }
+    }
+    StringBuilder_append(&sb, " }");
+    free(order);
+    char* out = StringBuilder_toString(&sb);
+    StringBuilder_free(&sb);
+    return RValue_makeOwnedString(out);
+}
+
 // json_encode(map [, prettify]): encodes a ds_map into a JSON object string.
 static RValue builtin_json_encode(VMContext* ctx, RValue* args, int32_t argCount) {
     REQUIRE_ARGC_AT_LEAST("json_encode", 1, RValue_makeOwnedString(safeStrdup("{}")));
@@ -19408,6 +19647,7 @@ static RValue builtin_json_encode(VMContext* ctx, RValue* args, int32_t argCount
     // TODO: Implement prettify!
     //bool prettify = argCount == 2 ? RValue_toBool(args[1]) : false;
     DsMapEntry** mapPtr = dsMapGet(runner, mapIndex);
+    if (mapPtr != nullptr && dsIsGms1(ctx->dataWin)) return jsonEncodeGms1(ctx->dataWin, *mapPtr);
     bool useFloatMarkers = DataWin_isVersionAtLeast(ctx->dataWin, 2023, 2, 0, 0);
 
     JsonWriter writer = JsonWriter_create();
@@ -19620,6 +19860,114 @@ static RValue builtin_json_decode(VMContext* ctx, RValue* args, int32_t argCount
     }
 
     return RValue_makeReal((GMLReal)dsMapCreate(runner));
+}
+
+// ===[ Secure saves ]===
+// A secure save is the real runner's format: a hex prefix (an identifier of the machine that wrote
+// it, which the real runner checks) followed by base64(json_encode(map)). The HTML5 runner's prefix
+// is 40 characters; the Windows runner's is 80, and this is the one it writes under gm-recomp (a real
+// GMS 1.4 runner on a fixed emulated machine), the same in every run and every file.
+#define SECURE_SAVE_WINDOWS_PREFIX "a7ce26f71e9777fc1fced8923b62b029a171960f4a9dcb8bcbdc54741c77fe2645e97e73511b0f37"
+#define SECURE_SAVE_HTML5_PREFIX "6496af6d018f7edd220d024fc6ca533a8eaf848b"
+
+// Finds the payload whatever the prefix's length: base64 of a JSON object starts with 'e'. Returns
+// the decoded JSON (owned) and its offset in text, or nullptr.
+static char* securePayload(const char* text, size_t* offset) {
+    size_t len = strlen(text);
+    for (size_t i = 0; len > i; i++) {
+        if (text[i] != 'e' || (len - i) % 4 != 0) continue;
+        char* json = safeMalloc(BASE64_DECODE_OUT_SIZE(len - i) + 1);
+        unsigned int n = base64_decode(text + i, (unsigned int) (len - i), (unsigned char*) json);
+        json[n] = '\0';
+        JsonValue* parsed = n > 0 && json[0] == '{' ? JsonReader_parse(json) : nullptr;
+        if (parsed != nullptr) {
+            JsonReader_free(parsed);
+            *offset = i;
+            return json;
+        }
+        free(json);
+    }
+    return nullptr;
+}
+
+// The prefix never decides whether a save loads, so saves move between runners and installs.
+static RValue builtin_ds_map_secure_load(VMContext* ctx, RValue* args, int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("ds_map_secure_load", 1, RValue_makeReal(-1.0));
+    FileSystem* fs = ctx->runner->fileSystem;
+    const char* path = args[0].type == RVALUE_STRING && args[0].string != nullptr ? args[0].string : "";
+    char* text = fs->vtable->fileExists(fs, path) ? fs->vtable->readFileText(fs, path) : nullptr;
+    if (text == nullptr) return RValue_makeReal(-1.0);
+    size_t offset;
+    char* json = securePayload(text, &offset);
+    free(text);
+    if (json == nullptr) return RValue_makeReal(-1.0);
+    RValue arg = RValue_makeOwnedString(json);
+    RValue map = builtin_json_decode(ctx, &arg, 1);
+    RValue_free(&arg);
+    return map;
+}
+
+// A file that already exists keeps its prefix, so a save from a real install still passes that
+// install's check when it goes back. New files, and files carrying the HTML5 prefix (which the
+// Windows runner rejects), get the Windows one.
+static RValue builtin_ds_map_secure_save(VMContext* ctx, RValue* args, int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("ds_map_secure_save", 2, RValue_makeBool(false));
+    FileSystem* fs = ctx->runner->fileSystem;
+    if (dsMapGet(ctx->runner, RValue_toInt32(args[0])) == nullptr) return RValue_makeBool(false);
+    const char* path = args[1].type == RVALUE_STRING && args[1].string != nullptr ? args[1].string : "";
+
+    char* prefix = safeStrdup(SECURE_SAVE_WINDOWS_PREFIX);
+    char* old = fs->vtable->fileExists(fs, path) ? fs->vtable->readFileText(fs, path) : nullptr;
+    size_t offset;
+    char* oldJson = old != nullptr ? securePayload(old, &offset) : nullptr;
+    if (oldJson != nullptr && !(offset == strlen(SECURE_SAVE_HTML5_PREFIX) && strncmp(old, SECURE_SAVE_HTML5_PREFIX, offset) == 0)) {
+        free(prefix);
+        prefix = safeMalloc(offset + 1);
+        memcpy(prefix, old, offset);
+        prefix[offset] = '\0';
+    }
+    free(oldJson);
+    free(old);
+
+    RValue json = builtin_json_encode(ctx, args, 1);
+    size_t jsonLen = strlen(json.string) + 1; // the real runner encodes the terminating NUL too
+    size_t prefixLen = strlen(prefix);
+    char* out = safeMalloc(prefixLen + BASE64_ENCODE_OUT_SIZE(jsonLen));
+    memcpy(out, prefix, prefixLen);
+    base64_encode((const unsigned char*) json.string, (unsigned int) jsonLen, out + prefixLen);
+    bool ok = fs->vtable->writeFileText(fs, path, out);
+    free(out);
+    free(prefix);
+    RValue_free(&json);
+    return RValue_makeBool(ok);
+}
+
+// md5_string_unicode(str): MD5 of the string as UTF-16LE, as the 1.4 Windows runner computes it. That
+// runner hashes as many 16-bit units as the string has UTF-8 bytes, so past the end of a non-ASCII
+// string it hashes the terminator and then stray memory; zeros stand in for that memory, which
+// matches it exactly whenever it is deterministic (ASCII, and up to 2-byte characters).
+static RValue builtin_md5_string_unicode(VMContext* ctx, RValue* args, int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("md5_string_unicode", 1, RValue_makeOwnedString(safeStrdup("")));
+    char* str = RValue_toString(args[0], ctx->runner->dataWin);
+    int32_t len = (int32_t) strlen(str);
+    uint8_t* wide = safeCalloc((size_t) len * 2 + 1, 1);
+    int32_t pos = 0;
+    int32_t n = 0;
+    while (len > pos) {
+        // Characters beyond the BMP come out as U+FFFD; the real runner's hash of them includes stray memory anyway.
+        uint16_t unit = TextUtils_decodeUtf8(str, len, &pos);
+        wide[n++] = (uint8_t) unit;
+        wide[n++] = (uint8_t) (unit >> 8);
+    }
+    free(str);
+
+    MD5_CTX mctx;
+    MD5Init(&mctx);
+    if (len > 0) MD5Update(&mctx, wide, (unsigned int) len * 2);
+    unsigned char digest[16];
+    MD5Final(digest, &mctx);
+    free(wide);
+    return RValue_makeOwnedString(convertToHexString(digest, 16));
 }
 
 static RValue builtin_object_exists(VMContext* ctx, RValue* args, int32_t argCount) {
@@ -26043,6 +26391,9 @@ void VMBuiltins_registerAll(VMContext* ctx) {
     VM_registerBuiltin(ctx, "json_decode", builtin_json_decode);
     VM_registerBuiltin(ctx, "json_parse", builtin_json_parse);
     VM_registerBuiltin(ctx, "json_encode", builtin_json_encode);
+    VM_registerBuiltin(ctx, "ds_map_secure_save", builtin_ds_map_secure_save);
+    VM_registerBuiltin(ctx, "ds_map_secure_load", builtin_ds_map_secure_load);
+    VM_registerBuiltin(ctx, "md5_string_unicode", builtin_md5_string_unicode);
     VM_registerBuiltin(ctx, "font_add_sprite", builtin_font_add_sprite);
     VM_registerBuiltin(ctx, "font_add_sprite_ext", builtin_font_add_sprite_ext);
     VM_registerBuiltin(ctx, "font_exists", builtin_font_exists);
